@@ -1,4 +1,4 @@
-name: DSH Ubuntu 二次打包 / Repack DSH for Ubuntu
+name: Repack DSH for Ubuntu
 
 on:
   push:
