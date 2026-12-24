@@ -219,17 +219,16 @@ jobs:
           done
 
           # 内置 Python 自包含验证: 清空 PATH，只靠打包内运行时 import 关键库
-          PY="$RES/runtime/primary-runtime/dependencies/python/bin/python3"
+          # 注意: 仅断言上游 primary-runtime lock.json 里的包；
           [[ -x "$PY" ]] || { echo "缺少内置 Python: $PY"; exit 1; }
           PYSCRATCH="$(mktemp -d)"
-          env -i PATH= TMPDIR="$PYSCRATCH" MPLCONFIGDIR="$PYSCRATCH" \
-            "$PY" -I -B -c 'import numpy, pandas, matplotlib, PIL, lxml'
+          env -i PATH= TMPDIR="$PYSCRATCH" \
+            "$PY" -I -B -c 'import numpy, pandas, PIL, lxml, docx, pptx, openpyxl, xlsxwriter, pypdf'
           rm -rf "$PYSCRATCH"
 
           # Electron Node 模式可启动
           ELECTRON_RUN_AS_NODE=1 "$BIN" -e 'console.log("electron-node-ok")' | grep -q electron-node-ok
           echo "全部冒烟通过 (executable=$BIN)"
-
       - name: 收集产物 / Collect artifacts
         shell: bash
         run: |
