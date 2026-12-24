@@ -1,0 +1,229 @@
+name: DSH Ubuntu 二次打包 / Repack DSH for Ubuntu
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      dsh_ref:
+        description: "上游 ref / tag / commit（默认 dsh-v0.3.0-rc.4）"
+        required: false
+        type: string
+        default: dsh-v0.3.0-rc.4
+      product_name:
+        description: "二次打包产品名（留空保持 DeepSeek Harness）"
+        required: false
+        type: string
+        default: "1Panel Enterprise Agent"
+
+concurrency:
+  group: dsh-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DSH_REF: ${{ inputs.dsh_ref || 'dsh-v0.3.0-rc.4' }}
+  PRODUCT_NAME: ${{ inputs.product_name || 'DeepSeek Harness' }}
+  DSH_TYPESCRIPT_COMPILER: typescript6
+  DSH_SRC_DIR: ${{ github.workspace }}/deepseek-harness
+  DSH_CACHE_DIR: /home/runner/.dsh-cache
+  # 对齐上游 unsigned 打包契约（全 job 生效）
+  CI: "true"
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+  DSH_DESKTOP_UNSIGNED: "1"
+  DSH_DESKTOP_APP_ID: com.deepseek.harness
+  DSH_DESKTOP_TARGET_PLATFORM: linux
+  DSH_DESKTOP_TARGET_ARCH: x64
+  DSH_DESKTOP_PACKAGE_CACHE_DIR: /home/runner/.dsh-cache
+  ELECTRON_BUILDER_CACHE: /home/runner/.dsh-cache/electron-builder
+  CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+jobs:
+  package-ubuntu:
+    name: Ubuntu x64 二次打包 / Repack linux-x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      # ---------- 1. 从 DSH 仓库下载源码 ----------
+      - name: 解析上游 commit / Resolve upstream commit
+        id: ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git ls-remote https://github.com/deepseek-ai/deepseek-harness.git \
+            "refs/tags/$DSH_REF" "refs/tags/$DSH_REF^{}" "$DSH_REF" | tail -1 | cut -f1)"
+          [[ -n "$sha" ]] || { echo "无法解析上游 ref: $DSH_REF"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "上游 $DSH_REF -> $sha"
+
+      - name: 检出 DSH 源码 / Checkout deepseek-harness
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: deepseek-ai/deepseek-harness
+          ref: ${{ steps.ref.outputs.sha }}
+          path: deepseek-harness
+          submodules: recursive
+          fetch-depth: 1
+
+      # ---------- 2. 环境准备 ----------
+      - name: 安装 pnpm / Setup pnpm
+        uses: pnpm/action-setup@fe02b34f77f8bc703788d52c2a583ea4f47fa014 # v4.0.0
+        with:
+          version: 11
+
+      - name: 安装 Node.js / Setup Node.js
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: 24
+
+      - name: 安装系统依赖 / Install system packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          # AppImage/deb 工具链 + Electron 运行库 + 冒烟图形环境
+          sudo apt-get install -y --no-install-recommends \
+            xvfb dbus-x11 libnss3 libasound2t64 libfuse2t64 \
+            libgtk-3-0 libgbm1 libxss1 libxtst6 libsecret-1-0 \
+            rpm fakeroot dpkg
+
+      - name: 安装工作区依赖 / Install dependencies
+        shell: bash
+        working-directory: deepseek-harness
+        run: |
+          set -euo pipefail
+          corepack enable
+          pnpm install --frozen-lockfile
+
+      # ---------- 3. 编译打包 ----------
+      - name: 构建上游 / Build upstream
+        shell: bash
+        working-directory: deepseek-harness
+        run: pnpm run build --profile local
+
+      - name: 打包包族与准备运行时 / Pack families and prepare runtime
+        shell: bash
+        working-directory: deepseek-harness
+        run: |
+          set -euo pipefail
+          TARGET_ROOT="$DSH_SRC_DIR/apps/desktop/.desktop-build/targets/linux-x64"
+          PACKED="$TARGET_ROOT/packed"
+          pnpm exec tsx apps/desktop/scripts/pack-local-packages.ts --out "$PACKED/dsh"
+          pnpm --dir apps/desktop-host pack --pack-destination "$PACKED/dsh"
+          pnpm run release:pack --family vendor --out "$PACKED/vendor"
+          rm -rf "$PACKED/landlock" && mkdir -p "$PACKED/landlock"
+          pnpm --dir native/system run build:ts
+          pnpm --dir native/system/packages/entry pack --pack-destination "$PACKED/landlock"
+          # Electron 与内置 Python 运行时（下载命中缓存目录）
+          (cd apps/desktop && pnpm run prepare:runtime)
+          (cd apps/desktop && pnpm run prepare:packages)
+          (cd apps/desktop && pnpm run prepare:dsh)
+
+      - name: 二次打包定制品牌 / Rebrand (optional)
+        shell: bash
+        working-directory: deepseek-harness/apps/desktop
+        run: |
+          set -euo pipefail
+          if [[ "$PRODUCT_NAME" == "DeepSeek Harness" ]]; then
+            echo "保持上游品牌，跳过重命名"
+            exit 0
+          fi
+          EXEC_NAME="$(printf '%s' "$PRODUCT_NAME" | tr '[:upper:]' '[:lower:]' | tr ' ' '-')"
+          sed -i "s/productName: 'DeepSeek Harness'/productName: '$PRODUCT_NAME'/" scripts/electron-builder-config.mjs
+          sed -i "s/executableName: 'deepseek-harness'/executableName: '$EXEC_NAME'/" scripts/electron-builder-config.mjs
+          # 同步冒烟脚本引用的可执行名
+          sed -i "s/'deepseek-harness')/'$EXEC_NAME')/" scripts/desktop-build-paths.mjs
+
+      - name: electron-builder 打包 / Package AppImage and deb
+        shell: bash
+        working-directory: deepseek-harness/apps/desktop
+        run: |
+          set -euo pipefail
+          pnpm exec electron-builder \
+            --config electron-builder.config.mjs \
+            --linux AppImage deb --x64 \
+            --publish never
+          ls -lh .desktop-build/targets/linux-x64/unsigned-artifacts/
+
+      # ---------- 4. 测试 ----------
+      - name: 准备图形冒烟环境 / Prepare display for smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          nohup Xvfb :99 -screen 0 1280x800x24 > "$RUNNER_TEMP/xvfb.log" 2>&1 &
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=$(dbus-daemon --session --fork --print-address)" >> "$GITHUB_ENV"
+          # Ubuntu 24.04 AppArmor 限制非特权 userns，给打包出的 Electron 放行
+          if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
+             [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]; then
+            profile="$RUNNER_TEMP/dsh-ci.apparmor"
+            cat > "$profile" <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile dsh-unpacked-ci "$DSH_SRC_DIR/apps/desktop/.desktop-build/targets/linux-x64/unsigned-artifacts/linux-unpacked/**" flags=(unconfined) { userns, }
+          profile dsh-electron-ci "$DSH_SRC_DIR/apps/desktop/.desktop-build/targets/linux-x64/electron/electron" flags=(unconfined) { userns, }
+          EOF
+            sudo apparmor_parser -r "$profile" || true
+          fi
+
+      - name: 冒烟测试 / Smoke tests
+        shell: bash
+        working-directory: deepseek-harness/apps/desktop
+        run: |
+          set -euo pipefail
+          # 上游 runtime 校验
+          pnpm exec tsx scripts/smoke-packaged-runtime.ts --unsigned
+
+          UNPACKED=".desktop-build/targets/linux-x64/unsigned-artifacts/linux-unpacked"
+          EXEC_NAME=deepseek-harness
+          if [[ "$PRODUCT_NAME" != "DeepSeek Harness" ]]; then
+            EXEC_NAME="$(printf '%s' "$PRODUCT_NAME" | tr '[:upper:]' '[:lower:]' | tr ' ' '-')"
+          fi
+          BIN="$UNPACKED/$EXEC_NAME"
+          RES="$UNPACKED/resources"
+
+          # 解包目录产物完整性
+          [[ -x "$BIN" ]] || { echo "缺少可执行文件: $BIN"; exit 1; }
+          for f in app.asar runtime/primary-runtime/runtime.json; do
+            [[ -e "$RES/$f" ]] || { echo "缺少打包资源: $RES/$f"; exit 1; }
+          done
+
+          # 内置 Python 自包含验证: 清空 PATH，只靠打包内运行时 import 关键库
+          PY="$RES/runtime/primary-runtime/dependencies/python/bin/python3"
+          [[ -x "$PY" ]] || { echo "缺少内置 Python: $PY"; exit 1; }
+          PYSCRATCH="$(mktemp -d)"
+          env -i PATH= TMPDIR="$PYSCRATCH" MPLCONFIGDIR="$PYSCRATCH" \
+            "$PY" -I -B -c 'import numpy, pandas, matplotlib, PIL, lxml'
+          rm -rf "$PYSCRATCH"
+
+          # Electron Node 模式可启动
+          ELECTRON_RUN_AS_NODE=1 "$BIN" -e 'console.log("electron-node-ok")' | grep -q electron-node-ok
+          echo "全部冒烟通过 (executable=$BIN)"
+
+      - name: 收集产物 / Collect artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ART="$DSH_SRC_DIR/apps/desktop/.desktop-build/targets/linux-x64/unsigned-artifacts"
+          find "$ART" -maxdepth 1 \( -name '*.AppImage' -o -name '*.deb' \) -exec cp -v {} dist/ \;
+          ls -lh dist/
+          test -n "$(ls dist/*.deb 2>/dev/null)" || { echo "未产出 deb"; exit 1; }
+
+      - name: 安装 deb 验证 / Verify deb installs
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y ./dist/*.deb
+          dpkg -l | grep -i -E 'deepseek|dsh' || true
+
+      - name: 上传产物 / Upload artifacts
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4.5.0
+        with:
+          name: dsh-ubuntu-x64-unsigned
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
