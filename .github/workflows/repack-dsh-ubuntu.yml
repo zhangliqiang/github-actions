@@ -67,12 +67,12 @@ jobs:
 
       # ---------- 2. 环境准备 ----------
       - name: 安装 pnpm / Setup pnpm
-        uses: pnpm/action-setup@fe02b34f77f8bc703788d52c2a583ea4f47fa014 # v4.0.0
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11
 
       - name: 安装 Node.js / Setup Node.js
-        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
