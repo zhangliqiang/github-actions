@@ -134,6 +134,36 @@ jobs:
           # 同步冒烟脚本引用的可执行名
           sed -i "s/'deepseek-harness')/'$EXEC_NAME')/" scripts/desktop-build-paths.mjs
 
+      - name: 补齐 deb 元数据 / Fill deb metadata
+        shell: bash
+        working-directory: deepseek-harness/apps/desktop
+        run: |
+          set -euo pipefail
+          # deb 的 FpmTarget 强制要求 homepage 与 author.email（作为 Maintainer）；
+          # 上游只出 AppImage 故未提供，这里注入。desktopName 消除 WM_CLASS 警告。
+          python3 - <<'PY'
+          import json, os
+          path = "package.json"
+          with open(path) as f:
+              pkg = json.load(f)
+          name = os.environ.get("PRODUCT_NAME", "DeepSeek Harness")
+          pkg.setdefault("homepage", "https://1panel.cn")
+          author = pkg.get("author")
+          if isinstance(author, str):
+              author = {"name": author}
+          if not isinstance(author, dict):
+              author = {}
+          author.setdefault("name", name)
+          author.setdefault("email", "support@fit2cloud.com")
+          pkg["author"] = author
+          pkg.setdefault("description", f"{name} desktop client (repacked from DeepSeek Harness)")
+          pkg.setdefault("desktopName", f"{name}.desktop")
+          with open(path, "w") as f:
+              json.dump(pkg, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          print("deb metadata ok:", pkg["homepage"], pkg["author"])
+          PY
+
       - name: electron-builder 打包 / Package AppImage and deb
         shell: bash
         working-directory: deepseek-harness/apps/desktop
@@ -215,7 +245,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get install -y ./dist/*.deb
-          dpkg -l | grep -i -E 'deepseek|dsh' || true
+          dpkg -l | grep -i -E 'deepseek|dsh|1panel' || true
 
       - name: 上传产物 / Upload artifacts
         uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4.5.0
