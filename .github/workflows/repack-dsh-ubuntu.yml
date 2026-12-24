@@ -1,9 +1,6 @@
 name: Repack DSH for Ubuntu
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
     inputs:
       dsh_ref:
